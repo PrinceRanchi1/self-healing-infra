@@ -1,0 +1,101 @@
+
+name: Delete All ECR Resources
+
+on:
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+
+permissions:
+  contents: read
+
+jobs:
+  delete-ecr:
+    name: Delete Frontend and Backend ECR
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # Checkout
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # AWS Authentication
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Verify AWS Account
+      - name: Verify AWS Identity
+        run: |
+          aws sts get-caller-identity
+
+      # Delete ECR repositories
+      - name: Delete All ECR Repositories
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Starting ECR cleanup..."
+
+          SERVICES="main appliances auto beauty books computers earphones electronics fashion food furniture googlegrocery googlemusic googlepay home mobiles sports toys two-wheelers"
+
+          for service in $SERVICES; do
+
+            REPO="shopping-site-$service"
+
+            echo "Checking repository: $REPO"
+
+            if aws ecr describe-repositories \
+              --repository-names "$REPO" \
+              --region "$AWS_REGION" >/dev/null 2>&1; then
+
+              aws ecr delete-repository \
+                --repository-name "$REPO" \
+                --force \
+                --region "$AWS_REGION"
+
+              echo "Deleted: $REPO"
+
+            else
+              echo "Repository not found: $REPO"
+            fi
+
+          done
+
+          # Backend repository
+          REPO="shopping-site-backend"
+
+          if aws ecr describe-repositories \
+            --repository-names "$REPO" \
+            --region "$AWS_REGION" >/dev/null 2>&1; then
+
+            aws ecr delete-repository \
+              --repository-name "$REPO" \
+              --force \
+              --region "$AWS_REGION"
+
+            echo "Deleted: $REPO"
+          fi
+
+          echo "ECR cleanup completed."
+
+      # Verify deletion
+      - name: Verify ECR Cleanup
+        run: |
+          REMAINING=$(aws ecr describe-repositories \
+            --region "$AWS_REGION" \
+            --query 'repositories[?starts_with(repositoryName, `shopping-site-`)].repositoryName' \
+            --output text)
+
+          if [ -n "$REMAINING" ]; then
+            echo "Some repositories still exist:"
+            echo "$REMAINING"
+            exit 1
+          fi
+
+          echo "All shopping-site ECR repositories deleted."
