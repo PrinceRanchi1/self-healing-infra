@@ -1,0 +1,151 @@
+
+name: infra Terraform Destroy
+
+on:
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+  TF_VERSION: "1.12.2"
+  TF_WORKING_DIR: EKS-Terraform
+  VPC_ID: vpc-0120c140eda204bd2
+
+permissions:
+  contents: read
+
+jobs:
+  terraform-destroy:
+    name: Terraform Destroy Infrastructure
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # CHECKOUT
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # AWS AUTHENTICATION
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # VERIFY AWS IDENTITY
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      # TERRAFORM SETUP
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      # TERRAFORM VERSION
+      - name: Terraform Version
+        run: terraform version
+
+      # TERRAFORM INIT
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init
+
+      # TERRAFORM VALIDATE
+      - name: Terraform Validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate
+
+      # CHECK EXISTING NETWORK DEPENDENCIES
+      - name: Check VPC Dependencies
+        run: |
+          echo "Checking VPC dependencies..."
+
+          echo "================================"
+          echo "NETWORK INTERFACES"
+          echo "================================"
+
+          aws ec2 describe-network-interfaces \
+            --filters Name=vpc-id,Values=${VPC_ID} \
+            --query 'NetworkInterfaces[*].[NetworkInterfaceId,SubnetId,Status,Description,Attachment.InstanceId]' \
+            --output table
+
+          echo "================================"
+          echo "NAT GATEWAYS"
+          echo "================================"
+
+          aws ec2 describe-nat-gateways \
+            --filter Name=vpc-id,Values=${VPC_ID} \
+            --query 'NatGateways[*].[NatGatewayId,SubnetId,State]' \
+            --output table
+
+          echo "================================"
+          echo "ELASTIC IP ADDRESSES"
+          echo "================================"
+
+          aws ec2 describe-addresses \
+            --query 'Addresses[*].[AllocationId,PublicIp,AssociationId,NetworkInterfaceId,InstanceId]' \
+            --output table
+
+          echo "================================"
+          echo "VPC ENDPOINTS"
+          echo "================================"
+
+          aws ec2 describe-vpc-endpoints \
+            --filters Name=vpc-id,Values=${VPC_ID} \
+            --query 'VpcEndpoints[*].[VpcEndpointId,ServiceName,State]' \
+            --output table
+
+      # DESTROY PLAN
+      - name: Terraform Destroy Plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform plan -destroy -out=destroy.tfplan
+
+      # DESTROY INFRASTRUCTURE
+      - name: Terraform Destroy
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform apply -auto-approve destroy.tfplan
+
+      # VERIFY DESTRUCTION
+      - name: Verify Terraform State
+        if: success()
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          echo "Checking Terraform state..."
+
+          terraform state list
+
+          RESOURCE_COUNT=$(terraform state list | wc -l)
+
+          if [ "$RESOURCE_COUNT" -ne 0 ]; then
+            echo "ERROR: Terraform resources still exist in state."
+            exit 1
+          fi
+
+          echo "Terraform destroy completed successfully."
+
+      # DIAGNOSTICS IF DESTROY FAILS
+      - name: Diagnose Remaining VPC Resources
+        if: failure()
+        run: |
+          echo "Terraform destruction failed."
+          echo "Checking remaining VPC dependencies..."
+
+          aws ec2 describe-network-interfaces \
+            --filters Name=vpc-id,Values=${VPC_ID} \
+            --output table || true
+
+          aws ec2 describe-nat-gateways \
+            --filter Name=vpc-id,Values=${VPC_ID} \
+            --output table || true
+
+          aws ec2 describe-vpc-endpoints \
+            --filters Name=vpc-id,Values=${VPC_ID} \
+            --output table || true
+
+          aws ec2 describe-addresses \
+            --output table || true
+
+          echo "Dependency diagnostics completed."
