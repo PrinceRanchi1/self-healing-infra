@@ -1,3 +1,4 @@
+
 ###########################################################
 # UBUNTU 24.04 AMI
 ###########################################################
@@ -7,16 +8,24 @@ data "aws_ssm_parameter" "ubuntu_ami" {
 }
 
 ###########################################################
-# UBUNTU ADMIN EC2 LAUNCH TEMPLATE
+# UBUNTU ADMIN EC2 LAUNCH TEMPLATE - SPOT
 ###########################################################
 
 resource "aws_launch_template" "eks_admin_lt" {
 
   name = "eks-admin-ubuntu-launch-template"
 
-  image_id = data.aws_ssm_parameter.ubuntu_ami.value
+  image_id      = data.aws_ssm_parameter.ubuntu_ami.value
+  instance_type = "c7i-flex.large"
 
-  instance_type = "t3.medium"
+  # Enable Spot Instance
+  instance_market_options {
+    market_type = "spot"
+
+    spot_options {
+      spot_instance_type = "one-time"
+    }
+  }
 
   vpc_security_group_ids = [
     aws_security_group.allow_all.id
@@ -57,10 +66,10 @@ resource "aws_launch_template" "eks_admin_lt" {
   }
 }
 
+###########################################################
+# ADMIN EC2 - SPOT
+###########################################################
 
-###########################################################
-# ADMIN EC2
-###########################################################
 resource "aws_instance" "eks" {
 
   subnet_id = aws_subnet.public1.id
@@ -174,4 +183,3 @@ EOF
     Name = "eks-admin"
   }
 }
-
