@@ -79,7 +79,7 @@ resource "aws_db_instance" "mysql" {
 
   publicly_accessible = true
 
-  backup_retention_period = 7
+  backup_retention_period = 0
 
   multi_az = false
 
