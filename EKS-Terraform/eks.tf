@@ -418,7 +418,7 @@ resource "aws_launch_template" "eks_node_template" {
   name = "chandra-eks-ubuntu-template"
 
   image_id      = data.aws_ami.ubuntu_eks.id
-  instance_type = "t3.medium"
+  instance_type = "c7i-flex.large"
 
   block_device_mappings {
     device_name = "/dev/sda1"
