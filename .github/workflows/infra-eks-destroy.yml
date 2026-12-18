@@ -1,0 +1,96 @@
+
+name: infra Terraform Destroy
+
+on:
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+  TF_VERSION: "1.12.2"
+  TF_WORKING_DIR: EKS-Terraform
+
+permissions:
+  contents: read
+
+jobs:
+  terraform-destroy:
+    name: Terraform Destroy Infrastructure
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # ============================================================
+      # CHECKOUT REPOSITORY
+      # ============================================================
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ============================================================
+      # AWS AUTHENTICATION
+      # ============================================================
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ============================================================
+      # VERIFY AWS IDENTITY
+      # ============================================================
+      - name: Verify AWS Identity
+        run: |
+          aws sts get-caller-identity
+
+      # ============================================================
+      # TERRAFORM SETUP
+      # ============================================================
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      # ============================================================
+      # TERRAFORM VERSION
+      # ============================================================
+      - name: Terraform Version
+        run: terraform version
+
+      # ============================================================
+      # TERRAFORM INIT
+      # ============================================================
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init
+
+      # ============================================================
+      # TERRAFORM VALIDATE
+      # ============================================================
+      - name: Terraform Validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate
+
+      # ============================================================
+      # TERRAFORM DESTROY PLAN
+      # ============================================================
+      - name: Terraform Destroy Plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform plan -destroy -out=destroy.tfplan
+
+      # ============================================================
+      # TERRAFORM DESTROY
+      # ============================================================
+      - name: Terraform Destroy
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform apply -auto-approve destroy.tfplan
+
+      # ============================================================
+      # VERIFY DESTRUCTION
+      # ============================================================
+      - name: Verify Terraform State
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform state list || true
+          echo "Terraform destroy workflow completed."
