@@ -1,0 +1,392 @@
+
+name: infra Terraform Destroy
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_destroy:
+        description: "Type DESTROY to confirm"
+        required: true
+        type: string
+      vpc_id:
+        description: "VPC ID"
+        required: true
+        default: "vpc-0120c140eda204bd2"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-destroy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  TF_VERSION: "1.12.2"
+  TF_WORKING_DIR: EKS-Terraform
+
+jobs:
+  terraform-destroy:
+    name: AWS Infrastructure Cleanup
+    runs-on: ubuntu-latest
+
+    env:
+      VPC_ID: ${{ inputs.vpc_id }}
+
+    steps:
+
+      # ==========================================
+      # 1. CONFIRM DESTRUCTION
+      # ==========================================
+      - name: Confirm Destruction
+        shell: bash
+        run: |
+          if [ "${{ inputs.confirm_destroy }}" != "DESTROY" ]; then
+            echo "Destruction not confirmed."
+            exit 1
+          fi
+
+          if [[ ! "$VPC_ID" =~ ^vpc-[0-9a-f]+$ ]]; then
+            echo "Invalid VPC ID."
+            exit 1
+          fi
+
+          echo "Target VPC: $VPC_ID"
+
+      # ==========================================
+      # 2. CHECKOUT
+      # ==========================================
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ==========================================
+      # 3. AWS AUTHENTICATION
+      # ==========================================
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ==========================================
+      # 4. VERIFY AWS IDENTITY
+      # ==========================================
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      # ==========================================
+      # 5. VERIFY VPC
+      # ==========================================
+      - name: Verify VPC
+        run: |
+          aws ec2 describe-vpcs \
+            --vpc-ids "$VPC_ID"
+
+      # ==========================================
+      # 6. SETUP TERRAFORM
+      # ==========================================
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      # ==========================================
+      # 7. TERRAFORM INIT
+      # ==========================================
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init
+
+      # ==========================================
+      # 8. TERRAFORM VALIDATE
+      # ==========================================
+      - name: Terraform Validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate
+
+      # ==========================================
+      # 9. FIRST TERRAFORM DESTROY
+      # ==========================================
+      - name: Terraform Destroy First Attempt
+        continue-on-error: true
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform plan -destroy -out=destroy-first.tfplan
+
+          terraform apply \
+            -auto-approve \
+            destroy-first.tfplan
+
+      # ==========================================
+      # 10. TERMINATE EC2 INSTANCES
+      # ==========================================
+      - name: Cleanup EC2 Instances
+        continue-on-error: true
+        shell: bash
+        run: |
+          INSTANCE_IDS=$(aws ec2 describe-instances \
+            --filters \
+              Name=vpc-id,Values="$VPC_ID" \
+              Name=instance-state-name,Values=pending,running,stopping,stopped \
+            --query 'Reservations[].Instances[].InstanceId' \
+            --output text)
+
+          if [ -n "$INSTANCE_IDS" ]; then
+            echo "Terminating EC2 instances..."
+
+            aws ec2 terminate-instances \
+              --instance-ids $INSTANCE_IDS || true
+
+            aws ec2 wait instance-terminated \
+              --instance-ids $INSTANCE_IDS || true
+          else
+            echo "No EC2 instances found."
+          fi
+
+      # ==========================================
+      # 11. DELETE LOAD BALANCERS
+      # ==========================================
+      - name: Cleanup Load Balancers
+        continue-on-error: true
+        shell: bash
+        run: |
+          LB_ARNS=$(aws elbv2 describe-load-balancers \
+            --query "LoadBalancers[?VpcId=='${VPC_ID}'].LoadBalancerArn" \
+            --output text)
+
+          for LB in $LB_ARNS; do
+            echo "Deleting $LB"
+
+            aws elbv2 delete-load-balancer \
+              --load-balancer-arn "$LB" || true
+          done
+
+          CLASSIC_LBS=$(aws elb describe-load-balancers \
+            --query "LoadBalancerDescriptions[?VPCId=='${VPC_ID}'].LoadBalancerName" \
+            --output text)
+
+          for LB in $CLASSIC_LBS; do
+            aws elb delete-load-balancer \
+              --load-balancer-name "$LB" || true
+          done
+
+      # ==========================================
+      # 12. DELETE VPC ENDPOINTS
+      # ==========================================
+      - name: Cleanup VPC Endpoints
+        continue-on-error: true
+        shell: bash
+        run: |
+          ENDPOINTS=$(aws ec2 describe-vpc-endpoints \
+            --filters Name=vpc-id,Values="$VPC_ID" \
+            --query 'VpcEndpoints[?State!=`deleted`].VpcEndpointId' \
+            --output text)
+
+          for EP in $ENDPOINTS; do
+            echo "Deleting endpoint $EP"
+
+            aws ec2 delete-vpc-endpoints \
+              --vpc-endpoint-ids "$EP" || true
+          done
+
+      # ==========================================
+      # 13. DELETE NAT GATEWAYS
+      # ==========================================
+      - name: Cleanup NAT Gateways
+        continue-on-error: true
+        shell: bash
+        run: |
+          NAT_IDS=$(aws ec2 describe-nat-gateways \
+            --filter Name=vpc-id,Values="$VPC_ID" \
+            --query 'NatGateways[?State!=`deleted` && State!=`deleting`].NatGatewayId' \
+            --output text)
+
+          for NAT in $NAT_IDS; do
+            echo "Deleting NAT Gateway $NAT"
+
+            aws ec2 delete-nat-gateway \
+              --nat-gateway-id "$NAT" || true
+          done
+
+          for NAT in $NAT_IDS; do
+            aws ec2 wait nat-gateway-deleted \
+              --nat-gateway-ids "$NAT" || true
+          done
+
+      # ==========================================
+      # 14. CLEANUP ELASTIC IPS
+      # ==========================================
+      - name: Cleanup Elastic IPs
+        continue-on-error: true
+        shell: bash
+        run: |
+          ADDRESSES=$(aws ec2 describe-addresses \
+            --query 'Addresses[?NetworkInterfaceId!=null].[AllocationId,AssociationId,NetworkInterfaceId]' \
+            --output text)
+
+          while read -r ALLOCATION ASSOCIATION ENI; do
+
+            [ -z "$ALLOCATION" ] && continue
+
+            ENI_VPC=$(aws ec2 describe-network-interfaces \
+              --network-interface-ids "$ENI" \
+              --query 'NetworkInterfaces[0].VpcId' \
+              --output text 2>/dev/null || true)
+
+            if [ "$ENI_VPC" = "$VPC_ID" ]; then
+
+              echo "Cleaning Elastic IP $ALLOCATION"
+
+              if [ -n "$ASSOCIATION" ] && [ "$ASSOCIATION" != "None" ]; then
+                aws ec2 disassociate-address \
+                  --association-id "$ASSOCIATION" || true
+              fi
+
+              aws ec2 release-address \
+                --allocation-id "$ALLOCATION" || true
+            fi
+
+          done <<< "$ADDRESSES"
+
+      # ==========================================
+      # 15. DELETE AVAILABLE NETWORK INTERFACES
+      # ==========================================
+      - name: Cleanup Available ENIs
+        continue-on-error: true
+        shell: bash
+        run: |
+          ENIS=$(aws ec2 describe-network-interfaces \
+            --filters Name=vpc-id,Values="$VPC_ID" \
+            --query 'NetworkInterfaces[?Status==`available` && RequesterManaged==`false`].NetworkInterfaceId' \
+            --output text)
+
+          for ENI in $ENIS; do
+            echo "Deleting ENI $ENI"
+
+            aws ec2 delete-network-interface \
+              --network-interface-id "$ENI" || true
+          done
+
+      # ==========================================
+      # 16. RETRY SUBNET DELETION
+      # ==========================================
+      - name: Delete Subnets - Skip Failures
+        continue-on-error: true
+        shell: bash
+        run: |
+          SUBNETS=$(aws ec2 describe-subnets \
+            --filters Name=vpc-id,Values="$VPC_ID" \
+            --query 'Subnets[].SubnetId' \
+            --output text)
+
+          for SUBNET in $SUBNETS; do
+            echo "Attempting subnet deletion: $SUBNET"
+
+            if aws ec2 delete-subnet \
+              --subnet-id "$SUBNET"; then
+              echo "Subnet deleted: $SUBNET"
+            else
+              echo "Skipping subnet: $SUBNET"
+              echo "AWS reports remaining dependencies."
+            fi
+          done
+
+      # ==========================================
+      # 17. DETACH AND DELETE INTERNET GATEWAY
+      # ==========================================
+      - name: Delete Internet Gateway - Skip Failures
+        continue-on-error: true
+        shell: bash
+        run: |
+          IGWS=$(aws ec2 describe-internet-gateways \
+            --filters Name=attachment.vpc-id,Values="$VPC_ID" \
+            --query 'InternetGateways[].InternetGatewayId' \
+            --output text)
+
+          for IGW in $IGWS; do
+
+            echo "Attempting IGW detach: $IGW"
+
+            if aws ec2 detach-internet-gateway \
+              --internet-gateway-id "$IGW" \
+              --vpc-id "$VPC_ID"; then
+
+              echo "IGW detached: $IGW"
+
+              aws ec2 delete-internet-gateway \
+                --internet-gateway-id "$IGW" || \
+                echo "Skipping IGW deletion: $IGW"
+
+            else
+              echo "Skipping IGW: $IGW"
+              echo "AWS reports remaining dependencies."
+            fi
+
+          done
+
+      # ==========================================
+      # 18. FINAL TERRAFORM DESTROY
+      # ==========================================
+      - name: Terraform Destroy Final Attempt
+        continue-on-error: true
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform destroy -auto-approve || \
+            echo "Some Terraform resources remain."
+
+      # ==========================================
+      # 19. FINAL RESOURCE REPORT
+      # ==========================================
+      - name: Report Remaining Resources
+        if: always()
+        shell: bash
+        run: |
+          echo "=================================="
+          echo "REMAINING SUBNETS"
+          echo "=================================="
+
+          aws ec2 describe-subnets \
+            --filters Name=vpc-id,Values="$VPC_ID" \
+            --query 'Subnets[*].[SubnetId,CidrBlock]' \
+            --output table || true
+
+          echo "=================================="
+          echo "REMAINING INTERNET GATEWAYS"
+          echo "=================================="
+
+          aws ec2 describe-internet-gateways \
+            --filters Name=attachment.vpc-id,Values="$VPC_ID" \
+            --output table || true
+
+          echo "=================================="
+          echo "REMAINING NETWORK INTERFACES"
+          echo "=================================="
+
+          aws ec2 describe-network-interfaces \
+            --filters Name=vpc-id,Values="$VPC_ID" \
+            --query 'NetworkInterfaces[*].[NetworkInterfaceId,SubnetId,Status,Description]' \
+            --output table || true
+
+      # ==========================================
+      # 20. TERRAFORM STATE REPORT
+      # ==========================================
+      - name: Terraform State Report
+        if: always()
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform state list || true
+
+      # ==========================================
+      # 21. FINAL STATUS
+      # ==========================================
+      - name: Final Cleanup Status
+        if: always()
+        run: |
+          echo "=================================="
+          echo "CLEANUP PROCESS FINISHED"
+          echo "=================================="
+          echo "Check remaining resources above."
